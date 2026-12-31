@@ -8,3 +8,8 @@ wheels/
 
 # Virtual environments
 .venv
+
+# Local tau2-bench benchmark data
+data/
+
+.env

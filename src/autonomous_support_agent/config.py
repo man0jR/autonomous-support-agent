@@ -34,3 +34,5 @@ class AppSettings(BaseSettings):
 
     # Hard upper bound on ReAct iterations to prevent degenerate tool loops
     max_agent_steps: int = Field(default=15, ge=1, le=50)
+
+    llm_parallel_tool_calls: bool = True

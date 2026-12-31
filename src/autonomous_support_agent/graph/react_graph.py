@@ -6,12 +6,18 @@ Flow:
                     -> (no tool calls)             -> END
 """
 
+import asyncio
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.state import CompiledStateGraph
 
 from autonomous_support_agent.domain import ToolCallResult, ToolExecutionError
+from autonomous_support_agent.domain.models import (
+    ToolCallRequest,
+    ToolRiskClass,
+    get_tool_risk,
+)
 from autonomous_support_agent.graph.state import AgentState
 from autonomous_support_agent.ports import LLMClient, ToolClient
 
@@ -55,32 +61,35 @@ def build_react_graph(
             "final_response": reply,
         }
 
-    async def execute_tools_node(state: AgentState) -> dict[str, Any]:
-        tool_messages: list[dict[str, Any]] = []
-
-        for req in state.pending_tool_calls:
-            try:
-                result = await tool_client.call_tool(req)
-            except ToolExecutionError as exc:
-                # Edge case: feed tool failures back as structured observations
-                # so the model can correct bad arguments instead of crashing the run.
-                result = ToolCallResult(
-                    call_id=req.call_id,
-                    tool_name=req.tool_name,
-                    ok=False,
-                    output=str(exc),
-                    error_code="tool_execution_error",
-                )
-
-            tool_messages.append(
-                {
-                    "role": "tool",
-                    "tool_call_id": result.call_id,
-                    "name": result.tool_name,
-                    "content": result.output,
-                    "ok": result.ok,
-                }
+    async def _run_single_tool(req: ToolCallRequest) -> dict[str, Any]:
+        try:
+            result = await tool_client.call_tool(req)
+        except ToolExecutionError as exc:
+            result = ToolCallResult(
+                call_id=req.call_id,
+                tool_name=req.tool_name,
+                ok=False,
+                output=str(exc),
+                error_code="tool_execution_error",
             )
+        return {
+            "role": "tool",
+            "tool_call_id": result.call_id,
+            "name": result.tool_name,
+            "content": result.output,
+            "ok": result.ok,
+        }
+
+    async def execute_tools_node(state: AgentState) -> dict[str, Any]:
+        pending = state.pending_tool_calls
+        all_read_only = all(
+            get_tool_risk(req.tool_name) == ToolRiskClass.READ_ONLY for req in pending
+        )
+
+        if len(pending) > 1 and all_read_only:
+            tool_messages = list(await asyncio.gather(*(_run_single_tool(req) for req in pending)))
+        else:
+            tool_messages = [await _run_single_tool(req) for req in pending]
 
         return {
             "messages": tool_messages,
