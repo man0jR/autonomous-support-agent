@@ -47,6 +47,12 @@ def main() -> None:
         action="store_true",
         help="Print outer-loop and LangGraph step-by-step execution trace.",
     )
+    parser.add_argument(
+        "--tool-backend",
+        choices=["direct", "mcp"],
+        default="mcp",
+        help="Tool execution backend: direct (Tau2EnvToolClient) or mcp (MCPToolClient).",
+    )
 
     args = parser.parse_args()
 
@@ -74,6 +80,7 @@ def main() -> None:
         user_llm=args.user_model,
         max_workers=args.max_workers,
         max_steps=args.max_steps,
+        tool_backend=args.tool_backend,
     )
 
     print("\n--- Evaluation Summary ---")

@@ -40,6 +40,10 @@ class OpenAILLMClient:
 
         self._client = AsyncOpenAI(api_key=settings.openai_api_key.get_secret_value())
 
+    async def aclose(self) -> None:
+        """Close the underlying AsyncOpenAI HTTP connection pool."""
+        await self._client.close()
+
     async def generate(
         self,
         messages: Sequence[dict[str, Any]],

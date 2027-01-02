@@ -41,14 +41,14 @@ class Tau2AgentAdapter(HalfDuplexAgent[Tau2AgentState]):
         tools: list[Any],
         domain_policy: str,
         max_steps: int = 15,
-        runner: asyncio.Runner | None = None,
+        aeloop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         super().__init__(tools=tools, domain_policy=domain_policy)
         # Tell tau2's Orchestrator to terminate cleanly with AGENT_STOP right after
         # executing transfer_to_human_agents, instead of re-invoking generate_next_message.
         self.additional_stop_tool_names = frozenset({"transfer_to_human_agents"})
         self._domain_policy = domain_policy
-        self._runner = runner
+        self._aeloop = aeloop
         self._graph = build_react_graph(
             llm_client=llm_client,
             tool_client=tool_client,
@@ -83,7 +83,11 @@ class Tau2AgentAdapter(HalfDuplexAgent[Tau2AgentState]):
         prev_len = len(state.messages)
         graph_input = AgentState(messages=list(state.messages))
         coro = self._graph.ainvoke(graph_input)
-        result = self._runner.run(coro) if self._runner is not None else asyncio.run(coro)
+        result = (
+            asyncio.run_coroutine_threadsafe(coro, self._aeloop).result()
+            if self._aeloop is not None
+            else asyncio.run(coro)
+        )
 
         new_messages: list[dict[str, Any]] = result["messages"][prev_len:]
         state.messages = list(result["messages"])
