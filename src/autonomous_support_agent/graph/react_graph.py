@@ -7,6 +7,8 @@ Flow:
 """
 
 import asyncio
+import logging
+import time
 from typing import Any, Literal
 
 from langgraph.graph import END, START, StateGraph
@@ -20,6 +22,15 @@ from autonomous_support_agent.domain.models import (
 )
 from autonomous_support_agent.graph.state import AgentState
 from autonomous_support_agent.ports import LLMClient, ToolClient
+
+logger = logging.getLogger(__name__)
+
+
+def _preview(text: str | None, limit: int = 72) -> str:
+    if not text:
+        return ""
+    flat = " ".join(text.split())
+    return flat if len(flat) <= limit else f"{flat[:limit]}..."
 
 
 def build_react_graph(
@@ -36,32 +47,52 @@ def build_react_graph(
     """
 
     async def reason_node(state: AgentState) -> dict[str, Any]:
+        step = state.step_count + 1
         tools = await tool_client.list_tools()
         turn = await llm_client.generate(state.messages, tools)
-        next_step = state.step_count + 1
 
         if turn.tool_calls:
-            # Record assistant tool-call intent in standard message format
-            assistant_msg: dict[str, Any] = {
-                "role": "assistant",
-                "content": turn.content or "",
-                "tool_calls": [tc.model_dump() for tc in turn.tool_calls],
-            }
-            return {
-                "messages": [assistant_msg],
-                "pending_tool_calls": turn.tool_calls,
-                "step_count": next_step,
-            }
+            all_read_only = all(
+                get_tool_risk(tc.tool_name) == ToolRiskClass.READ_ONLY
+                for tc in turn.tool_calls
+            )
+            mode = "PARALLEL" if len(turn.tool_calls) > 1 and all_read_only else "SEQUENTIAL"
+            summary = [
+                f"{tc.tool_name}({get_tool_risk(tc.tool_name).value})"
+                for tc in turn.tool_calls
+            ]
+            logger.debug(
+                "  [graph] node=reason step=%d -> pending=%d %s -> route=execute_tools (%s)",
+                step,
+                len(turn.tool_calls),
+                summary,
+                mode,
+            )
+        else:
+            logger.debug(
+                "  [graph] node=reason step=%d -> no tool calls -> route=END | reply=%r",
+                step,
+                _preview(turn.content),
+            )
 
-        reply = turn.content or ""
+        assistant_msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": turn.content or "",
+        }
+        if turn.tool_calls:
+            assistant_msg["tool_calls"] = [tc.model_dump() for tc in turn.tool_calls]
+
         return {
-            "messages": [{"role": "assistant", "content": reply}],
-            "pending_tool_calls": [],
-            "step_count": next_step,
-            "final_response": reply,
+            "messages": [assistant_msg],
+            "pending_tool_calls": list(turn.tool_calls),
+            "step_count": step,
+            "final_response": None if turn.tool_calls else (turn.content or ""),
         }
 
+
     async def _run_single_tool(req: ToolCallRequest) -> dict[str, Any]:
+        risk = get_tool_risk(req.tool_name).value
+        started = time.perf_counter()
         try:
             result = await tool_client.call_tool(req)
         except ToolExecutionError as exc:
@@ -72,6 +103,15 @@ def build_react_graph(
                 output=str(exc),
                 error_code="tool_execution_error",
             )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        logger.debug(
+            "      [tool:%s] %s(%s) -> ok=%s (%.1fms)",
+            risk,
+            req.tool_name,
+            req.arguments,
+            result.ok,
+            elapsed_ms,
+        )
         return {
             "role": "tool",
             "tool_call_id": result.call_id,
@@ -87,10 +127,16 @@ def build_react_graph(
         )
 
         if len(pending) > 1 and all_read_only:
-            tool_messages = list(await asyncio.gather(*(_run_single_tool(req) for req in pending)))
+            tool_messages = list(
+                await asyncio.gather(*(_run_single_tool(req) for req in pending))
+            )
         else:
             tool_messages = [await _run_single_tool(req) for req in pending]
 
+        logger.debug(
+            "  [graph] node=execute_tools -> returned %d tool msg(s) -> route=reason",
+            len(tool_messages),
+        )
         return {
             "messages": tool_messages,
             "pending_tool_calls": [],

@@ -1,6 +1,10 @@
 """CLI entrypoint for `uv run support-eval`."""
 
 import argparse
+import logging
+import sys
+
+from loguru import logger as loguru_logger
 
 from autonomous_support_agent.config import AppSettings
 from autonomous_support_agent.evals.runner import run_retail_eval
@@ -37,8 +41,24 @@ def main() -> None:
         default=5,
         help="Concurrent trial workers (default: 5).",
     )
+    parser.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        help="Print outer-loop and LangGraph step-by-step execution trace.",
+    )
 
     args = parser.parse_args()
+
+    if args.verbose:
+        loguru_logger.remove()
+        loguru_logger.add(sys.stderr, level="WARNING")
+        handler = logging.StreamHandler()
+        handler.setFormatter(logging.Formatter("%(message)s"))
+        pkg_logger = logging.getLogger("autonomous_support_agent")
+        pkg_logger.setLevel(logging.DEBUG)
+        pkg_logger.addHandler(handler)
+        pkg_logger.propagate = False
 
     settings = AppSettings()
     print(
@@ -52,6 +72,8 @@ def main() -> None:
         split=args.split,
         trials=args.trials,
         user_llm=args.user_model,
+        max_workers=args.max_workers,
+        max_steps=args.max_steps,
     )
 
     print("\n--- Evaluation Summary ---")

@@ -1,6 +1,7 @@
 """Runs tau2-bench Retail evaluations against our agent and aggregates metrics."""
 
 import asyncio
+import logging
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any
@@ -13,10 +14,12 @@ from tau2.user.user_simulator import UserSimulator
 
 from autonomous_support_agent.adapters.llm import OpenAILLMClient
 from autonomous_support_agent.adapters.tau2.agent_adapter import Tau2AgentAdapter
+from autonomous_support_agent.adapters.tau2.tool_client import Tau2EnvToolClient
 from autonomous_support_agent.config import AppSettings
 from autonomous_support_agent.evals.metrics import TrialOutcome, summarize_outcomes
 from autonomous_support_agent.evals.splits import SplitName, select_tasks
 
+logger = logging.getLogger(__name__)
 
 def _expects_escalation(task: Any) -> bool:
     """Check whether the task's ground-truth actions include a human transfer."""
@@ -39,10 +42,13 @@ def _run_single_trial(
     with asyncio.Runner() as runner:
         llm_client = OpenAILLMClient(settings)
         env = get_environment()
+        tool_client = Tau2EnvToolClient(env)
         agent = Tau2AgentAdapter(
             llm_client=llm_client,
+            tool_client=tool_client,
             tools=env.get_tools(),
             domain_policy=env.get_policy(),
+            max_steps=settings.max_agent_steps,
             runner=runner,
         )
         user = UserSimulator(
@@ -64,8 +70,14 @@ def _run_single_trial(
         simulation = orchestrator.run()
         elapsed_ms = (time.perf_counter() - started) * 1000.0
 
+    agent_state = getattr(orchestrator, "agent_state", None)
+    graded_simulation = (
+        simulation.model_copy(update={"messages": agent_state.tau2_transcript})
+        if agent_state is not None and agent_state.tau2_transcript
+        else simulation
+    )
     reward_info = evaluate_simulation(
-        simulation=simulation,
+        simulation=graded_simulation,
         task=task,
         evaluation_type=EvaluationType.ALL,
         solo_mode=False,
@@ -86,6 +98,16 @@ def _run_single_trial(
         latency_ms=elapsed_ms,
     )
     status = "PASS" if passed else "FAIL"
+    logger.debug(
+            "\n=== DONE | task=%s | reward=%.2f | outer_turns=%d | outer_steps=%d | tools=%d/%d | latency=%.0fms ===\n",
+            task.id,
+            reward_info.reward,
+            getattr(agent_state, "outer_turn", 0),
+            len(simulation.messages or []),
+            outcome.tool_calls_valid,
+            outcome.tool_calls_total,
+            elapsed_ms,
+        )
     print(
         f"[{status}] task={task.id} trial={trial_idx + 1}/{trials} "
         f"reward={reward_info.reward:.2f} latency={elapsed_ms:.0f}ms",
